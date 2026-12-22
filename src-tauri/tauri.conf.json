@@ -34,8 +34,8 @@
     ],
     "category": "Utility",
     "shortDescription": "Bloque les touches que ton chat écrase",
-    "copyright": "Copyright © 2026 Hugo Sohm",
-    "publisher": "Hugo Sohm",
+    "copyright": "Copyright © 2026 hugzsm",
+    "publisher": "hugzsm",
     "homepage": "https://github.com/HugoSohm/pattelock",
     "windows": {
       "nsis": {

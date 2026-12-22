@@ -2,7 +2,7 @@
 name = "pattelock"
 version = "0.3.0"
 description = "Pattelock: désactive temporairement des touches du clavier pour que ton chat puisse dormir dessus"
-authors = ["Hugo Sohm"]
+authors = ["hugzsm"]
 edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/HugoSohm/pattelock"
