@@ -11,6 +11,11 @@
 
 pub mod combo;
 pub mod keys;
+#[cfg_attr(
+    not(any(windows, target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+mod passed;
 
 #[cfg(target_os = "linux")]
 mod linux;

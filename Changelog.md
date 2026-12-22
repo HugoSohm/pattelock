@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed keys staying stuck (Ctrl for example) when they were already held down while blocking was turned on, even after unlocking or quitting Pattelock.
+
 ## 0.3.0
 
 - Block any other key too: click "+ Key" under the strip and press the key (letters, digits, Space, Enter, arrows, Shift, Win, Caps Lock, AltGr...). Up to 24 added keys, removed with a click. When they don't fit on one row, a "+N" button shows the rest.

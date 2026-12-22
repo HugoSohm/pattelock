@@ -22,6 +22,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
@@ -30,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::combo::{windows_native, windows_vk_native, ComboEvent, ModKey, ModTracker};
-use super::keys::from_windows;
+use super::keys::{from_windows, BlockableKey};
+use super::passed::PassedKeys;
 use super::{GuardMode, GuardStatus, KeyGuard, Reason, Shared};
 
 /// État partagé lu par la procédure du hook (une seule instance par processus).
@@ -53,6 +55,8 @@ struct KeyState {
     mods: ModTracker,
     /// Touches déjà enfoncées : on ne compte pas la répétition automatique.
     down: [bool; 256],
+    /// Touches que Windows croit enfoncées : leur relâchement doit passer.
+    passed: PassedKeys,
 }
 
 impl Default for KeyState {
@@ -60,6 +64,7 @@ impl Default for KeyState {
         Self {
             mods: ModTracker::default(),
             down: [false; 256],
+            passed: PassedKeys::default(),
         }
     }
 }
@@ -96,40 +101,59 @@ fn decide(shared: &Shared, kb: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         st.down[slot] = down;
         let combo = st.mods.handle(modifier(vk), native, down, unlock);
 
-        match shared.mode() {
-            GuardMode::Off => false,
-            GuardMode::FKeys => {
-                let Some(key) = from_windows(vk, kb.scanCode as u16, ext) else {
-                    // Touche supplémentaire, reconnue par sa position (scancode), ou
-                    // modificateur, reconnu par virtual-key.
-                    if !shared.blocks_custom(native) && !shared.blocks_custom(windows_vk_native(vk))
-                    {
-                        return false;
-                    }
-                    if first_press {
-                        shared.intercepted_custom();
-                    }
-                    return true;
-                };
-                if shared.mask() & key.bit() == 0 {
+        let swallow = judge(
+            shared,
+            vk,
+            native,
+            from_windows(vk, kb.scanCode as u16, ext),
+            first_press,
+            combo,
+        );
+        st.passed.filter(slot as u16, down, swallow)
+    })
+}
+
+/// Décision selon le mode, sans tenir compte de ce que Windows a déjà reçu.
+fn judge(
+    shared: &Shared,
+    vk: u32,
+    native: u32,
+    key: Option<BlockableKey>,
+    first_press: bool,
+    combo: ComboEvent,
+) -> bool {
+    match shared.mode() {
+        GuardMode::Off => false,
+        GuardMode::FKeys => {
+            let Some(key) = key else {
+                // Touche supplémentaire, reconnue par sa position (scancode), ou
+                // modificateur, reconnu par virtual-key.
+                if !shared.blocks_custom(native) && !shared.blocks_custom(windows_vk_native(vk)) {
                     return false;
                 }
                 if first_press {
-                    shared.intercepted(Some(key));
+                    shared.intercepted_custom();
                 }
-                true
+                return true;
+            };
+            if shared.mask() & key.bit() == 0 {
+                return false;
             }
-            GuardMode::All => {
-                if combo == ComboEvent::Unlock {
-                    shared.unlock_pressed();
-                } else if first_press {
-                    shared.intercepted(from_windows(vk, kb.scanCode as u16, ext));
-                }
-                // Tout est avalé, y compris les modificateurs (suivis ci-dessus).
-                true
+            if first_press {
+                shared.intercepted(Some(key));
             }
+            true
         }
-    })
+        GuardMode::All => {
+            if combo == ComboEvent::Unlock {
+                shared.unlock_pressed();
+            } else if first_press {
+                shared.intercepted(key);
+            }
+            // Tout est avalé, y compris les modificateurs (suivis par `decide`).
+            true
+        }
+    }
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -198,6 +222,17 @@ fn sync(shared: &Shared, status: &Mutex<GuardStatus>) {
             match hook {
                 Ok(h) => {
                     HOOK.set(Some(h));
+                    // Touches déjà enfoncées (le chat est couché dessus, ou le raccourci de
+                    // verrouillage lui-même). Lu après la pose du hook : ce qui change
+                    // ensuite passe par lui, une fois ce message traité.
+                    KEYS.with_borrow_mut(|st| {
+                        for vk in 0..=0xFF_u16 {
+                            // SAFETY : simple lecture de l'état du clavier.
+                            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                                st.passed.insert(vk);
+                            }
+                        }
+                    });
                     log::info!("hook clavier installé");
                     set_status(status, GuardStatus::Ok);
                 }

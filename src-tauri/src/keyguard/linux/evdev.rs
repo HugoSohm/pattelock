@@ -5,7 +5,9 @@
 //! de changement de mode. Le clavier n'est capturé que si le blocage est actif : en
 //! pause, on lit seulement les événements pour reconnaître le raccourci (le plugin
 //! global-shortcut ne fonctionne pas sous Wayland). Le noyau relâche les claviers si le
-//! processus meurt. Les claviers branchés en cours de route sont détectés (toutes les 2 s).
+//! processus meurt. Une capture ne doit laisser aucune touche enfoncée derrière elle : voir
+//! `release_physical` et `release_virtual`. Les claviers branchés en cours de route sont détectés
+//! (toutes les 2 s).
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -18,10 +20,11 @@ use std::thread;
 use std::time::Duration;
 
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode};
+use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, SynchronizationCode};
 
 use super::super::combo::{ComboEvent, ModKey, ModTracker};
 use super::super::keys::from_evdev_key;
+use super::super::passed::PassedKeys;
 use super::super::{GuardMode, GuardStatus, KeyGuard, Reason, Shared};
 
 const VIRTUAL_NAME: &str = "Pattelock virtual keyboard";
@@ -146,6 +149,20 @@ impl Inner {
         }
     }
 
+    /// Relâche sur le clavier virtuel les touches qu'on y a enfoncées : une fois le vrai
+    /// clavier rendu au système (ou débranché), leur relâchement n'y arriverait plus.
+    fn release_virtual(&self, passed: &mut PassedKeys) {
+        let events = releases(passed.drain());
+        if events.is_empty() {
+            return;
+        }
+        if let Ok(mut v) = self.virt.lock() {
+            if let Err(e) = v.emit(&events) {
+                log::warn!("relâchement des touches impossible : {e}");
+            }
+        }
+    }
+
     /// Cherche les nouveaux claviers et lance un thread pour chacun.
     fn scan(self: &Arc<Self>) {
         let mut found = 0;
@@ -191,7 +208,9 @@ impl Inner {
                     dev.name().unwrap_or("?"),
                     path.display()
                 );
-                device_loop(&inner, dev, wake_rx);
+                let mut passed = PassedKeys::default();
+                device_loop(&inner, dev, wake_rx, &mut passed);
+                inner.release_virtual(&mut passed);
                 log::info!("clavier débranché : {}", path.display());
                 if let Ok(mut t) = inner.tracked.lock() {
                     t.remove(&path);
@@ -203,7 +222,29 @@ impl Inner {
     }
 }
 
-fn device_loop(inner: &Inner, mut dev: Device, mut wake: UnixStream) {
+fn releases(codes: impl IntoIterator<Item = u16>) -> Vec<InputEvent> {
+    codes
+        .into_iter()
+        .map(|code| InputEvent::new(EventType::KEY.0, code, 0))
+        .collect()
+}
+
+/// Relâche les touches enfoncées du vrai clavier, juste avant de le capturer. Le bureau ne
+/// verra pas leur vrai relâchement, et les croirait enfoncées même après la capture.
+fn release_physical(dev: &mut Device) -> std::io::Result<()> {
+    let mut events = releases(dev.get_key_state()?.iter().map(|k| k.code()));
+    if events.is_empty() {
+        return Ok(());
+    }
+    events.push(InputEvent::new(
+        EventType::SYNCHRONIZATION.0,
+        SynchronizationCode::SYN_REPORT.0,
+        0,
+    ));
+    dev.send_events(&events)
+}
+
+fn device_loop(inner: &Inner, mut dev: Device, mut wake: UnixStream, passed: &mut PassedKeys) {
     if dev.set_nonblocking(true).is_err() || wake.set_nonblocking(true).is_err() {
         return;
     }
@@ -213,9 +254,17 @@ fn device_loop(inner: &Inner, mut dev: Device, mut wake: UnixStream) {
         // Capture seulement si le blocage est actif.
         let want = inner.shared.mode() != GuardMode::Off;
         if want != grabbed {
+            if want {
+                if let Err(e) = release_physical(&mut dev) {
+                    log::warn!("relâchement des touches impossible : {e}");
+                }
+            }
             let res = if want { dev.grab() } else { dev.ungrab() };
             match res {
-                Ok(()) => grabbed = want,
+                Ok(()) => {
+                    grabbed = want;
+                    inner.release_virtual(passed);
+                }
                 Err(e) => log::warn!("capture du clavier impossible : {e}"),
             }
             tracker.reset();
@@ -264,11 +313,13 @@ fn device_loop(inner: &Inner, mut dev: Device, mut wake: UnixStream) {
             if ev.event_type() != EventType::KEY {
                 continue;
             }
-            if judge(&inner.shared, &mut tracker, ev.code(), ev.value()) == Verdict::Forward {
+            let verdict = judge(&inner.shared, &mut tracker, ev.code(), ev.value());
+            // Hors capture, rien n'est réémis : il n'y a rien à retenir.
+            if grabbed && !passed.filter(ev.code(), ev.value() != 0, verdict == Verdict::Swallow) {
                 out.push(ev);
             }
         }
-        if grabbed && !out.is_empty() {
+        if !out.is_empty() {
             if let Ok(mut v) = inner.virt.lock() {
                 if let Err(e) = v.emit(&out) {
                     log::warn!("réémission impossible : {e}");

@@ -11,7 +11,7 @@
 //! Limites : en saisie sécurisée (champs mot de passe), le tap ne voit pas les touches ;
 //! certaines touches (Globe / fn, Ne pas déranger) sont gérées plus bas que le tap.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
@@ -31,6 +31,7 @@ use objc2_core_graphics::{
 
 use super::combo::Mods;
 use super::keys::{from_macos_keycode, macos_function_row_keycode, macos_media_key};
+use super::passed::PassedKeys;
 use super::{GuardMode, GuardStatus, KeyGuard, Reason, Shared};
 
 const SETTINGS_URL: &str =
@@ -47,6 +48,8 @@ static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(null_mut());
 thread_local! {
     /// Modificateurs vus au dernier `FlagsChanged` (thread du tap uniquement).
     static PREV_FLAGS: Cell<u64> = const { Cell::new(0) };
+    /// Touches que le système croit enfoncées (thread du tap uniquement).
+    static PASSED: RefCell<PassedKeys> = RefCell::new(PassedKeys::default());
 }
 
 const MOD_FLAGS: u64 = CGEventFlags::MaskShift.0
@@ -71,6 +74,12 @@ fn mods_of(flags: CGEventFlags) -> Mods {
         m |= Mods::META;
     }
     Mods(m)
+}
+
+/// Laisse passer le relâchement d'une touche dont l'appui a été transmis.
+fn filter(ev: &CGEvent, down: bool, swallow: bool) -> bool {
+    let code = CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode) as u16;
+    PASSED.with_borrow_mut(|p| p.filter(code, down, swallow))
 }
 
 fn key_event(shared: &Shared, ev: &CGEvent, down: bool) -> bool {
@@ -124,6 +133,10 @@ fn flags_changed(shared: &Shared, ev: &CGEvent) -> bool {
     let prev = PREV_FLAGS.replace(flags);
     // Un modificateur vient d'être enfoncé : c'est aussi un coup de patte.
     let pressed = flags & !prev != 0;
+    filter(ev, pressed, judge_flags(shared, ev, pressed))
+}
+
+fn judge_flags(shared: &Shared, ev: &CGEvent, pressed: bool) -> bool {
     match shared.mode() {
         GuardMode::Off => false,
         // Modificateur ajouté comme touche (Maj, Cmd...). Le système garde l'état du
@@ -179,8 +192,8 @@ fn system_defined(shared: &Shared, ev: &CGEvent) -> bool {
 
 fn decide(shared: &Shared, ty: CGEventType, ev: &CGEvent) -> bool {
     match ty {
-        CGEventType::KeyDown => key_event(shared, ev, true),
-        CGEventType::KeyUp => key_event(shared, ev, false),
+        CGEventType::KeyDown => filter(ev, true, key_event(shared, ev, true)),
+        CGEventType::KeyUp => filter(ev, false, key_event(shared, ev, false)),
         CGEventType::FlagsChanged => flags_changed(shared, ev),
         t if t.0 == SYSTEM_DEFINED => system_defined(shared, ev),
         _ => false,
