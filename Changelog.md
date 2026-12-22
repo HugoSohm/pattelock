@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - Fixed keys staying stuck (Ctrl for example) when they were already held down while blocking was turned on, even after unlocking or quitting Pattelock.
 

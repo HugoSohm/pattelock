@@ -1,7 +1,7 @@
 {
   "name": "pattelock",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Pattelock - Let your cat nap on the keyboard: temporarily disables keys it would press",
   "author": "hugzsm (https://hugzsm.com)",
   "license": "AGPL-3.0-or-later",

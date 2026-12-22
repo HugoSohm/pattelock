@@ -1,6 +1,6 @@
 [package]
 name = "pattelock"
-version = "0.3.0"
+version = "0.3.1"
 description = "Pattelock: désactive temporairement des touches du clavier pour que ton chat puisse dormir dessus"
 authors = ["hugzsm"]
 edition = "2021"
